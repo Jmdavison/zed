@@ -1,0 +1,145 @@
+#cloud-config
+#
+# Cloud-Init for Dev Server Droplets
+#
+# This configures a fresh Ubuntu droplet to run the dev server via Docker.
+# Used by the provisioner CLI when creating new droplets.
+#
+# Variables (replaced by provisioner):
+#   {{SSH_PUBLIC_KEY}}     - User's SSH public key
+#   {{IMAGE_TAG}}          - Docker image tag (default: latest)
+#
+# Docker Hub image: jacobdavison12/devserver
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - apt-transport-https
+  - ca-certificates
+  - curl
+  - gnupg
+  - lsb-release
+  - jq
+
+# Install Docker
+runcmd:
+  # Add Docker's official GPG key
+  - mkdir -p /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+  - chmod a+r /etc/apt/keyrings/docker.gpg
+
+  # Add Docker repository
+  - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list
+
+  # Install Docker
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+
+  # Enable Docker service
+  - systemctl enable docker
+  - systemctl start docker
+
+  # Create devserver directory
+  - mkdir -p /opt/devserver
+  - cd /opt/devserver
+
+  # Create docker-compose.yml
+  - |
+    cat > /opt/devserver/docker-compose.yml << 'EOF'
+    services:
+      devserver:
+        image: jacobdavison12/devserver:{{IMAGE_TAG}}
+        container_name: devserver
+        restart: unless-stopped
+        ports:
+          - "22:22"
+          - "8080:8080"
+          - "9999:9999"
+        environment:
+          - SSH_PUBLIC_KEY={{SSH_PUBLIC_KEY}}
+          - START_DAEMON=1
+          - START_MEMPALACE=1
+          - RUST_LOG=info
+        volumes:
+          - devserver-home:/home/dev
+          - mempalace-data:/var/lib/mempalace
+        healthcheck:
+          test: ["CMD", "pgrep", "-f", "daemon"]
+          interval: 30s
+          timeout: 10s
+          retries: 3
+          start_period: 10s
+    volumes:
+      devserver-home:
+      mempalace-data:
+    EOF
+
+  # Pull and start the container
+  - cd /opt/devserver && docker compose pull
+  - cd /opt/devserver && docker compose up -d
+
+  # Create helper scripts
+  - |
+    cat > /usr/local/bin/devserver-logs << 'EOF'
+    #!/bin/bash
+    cd /opt/devserver && docker compose logs -f
+    EOF
+    chmod +x /usr/local/bin/devserver-logs
+
+  - |
+    cat > /usr/local/bin/devserver-update << 'EOF'
+    #!/bin/bash
+    cd /opt/devserver && docker compose pull && docker compose up -d
+    EOF
+    chmod +x /usr/local/bin/devserver-update
+
+  - |
+    cat > /usr/local/bin/devserver-status << 'EOF'
+    #!/bin/bash
+    cd /opt/devserver && docker compose ps
+    EOF
+    chmod +x /usr/local/bin/devserver-status
+
+# Create systemd service for auto-start
+write_files:
+  - path: /etc/systemd/system/devserver.service
+    content: |
+      [Unit]
+      Description=Dev Server (Docker)
+      Requires=docker.service
+      After=docker.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      WorkingDirectory=/opt/devserver
+      ExecStart=/usr/bin/docker compose up -d
+      ExecStop=/usr/bin/docker compose down
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/motd
+    content: |
+      ============================================
+        Dev Server Droplet
+      ============================================
+
+      Quick commands:
+        devserver-status  - Show container status
+        devserver-logs    - Follow container logs
+        devserver-update  - Pull latest image and restart
+
+      SSH into dev environment:
+        ssh dev@localhost (from inside container)
+
+      Container management:
+        cd /opt/devserver
+        docker compose [up|down|logs|ps]
+
+      ============================================
+
+final_message: |
+  Dev server droplet is ready!
+  Connect via SSH on port 22 (forwarded to container)

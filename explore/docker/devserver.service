@@ -1,0 +1,38 @@
+[Unit]
+Description=Dev Server Daemon (Zed Remote Server)
+Documentation=https://github.com/zed-industries/zed
+After=network.target
+
+[Service]
+Type=simple
+User=dev
+Group=dev
+
+ExecStart=/opt/devserver/daemon run
+Restart=always
+RestartSec=5
+
+WorkingDirectory=/home/dev
+Environment=HOME=/home/dev
+Environment=RUST_LOG=info
+Environment=MEMPALACE_VENV=/opt/mempalace
+Environment=PATH=/home/dev/.cargo/bin:/usr/local/go/bin:/home/dev/go/bin:/usr/local/bin:/usr/bin:/bin
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/dev
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=devserver
+
+[Install]
+WantedBy=multi-user.target

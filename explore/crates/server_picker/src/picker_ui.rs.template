@@ -1,0 +1,519 @@
+// Server Picker UI - GPUI Modal Component Template
+//
+// This file requires Zed dependencies to compile. When integrating into the
+// stripped Zed codebase:
+// 1. Rename this file to picker_ui.rs
+// 2. Add the required dependencies to Cargo.toml
+// 3. Uncomment the module import in server_picker.rs
+
+use crate::config::{ServerConfig, ServersFile};
+use anyhow::Result;
+use editor::Editor;
+use gpui::{
+    actions, div, prelude::*, px, Action, AnyElement, App, ClickEvent, Context, DismissEvent,
+    Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle, SharedString, Subscription, Task,
+    WeakEntity, Window,
+};
+use remote::{RemoteConnectionOptions, SshConnectionOptions};
+use std::sync::Arc;
+use ui::{
+    prelude::*, Button, ButtonCommon, ButtonStyle, Clickable, Icon, IconButton, IconButtonShape,
+    IconName, KeyBinding, Label, List, ListItem, ListSeparator, Modal, ModalFooter, ModalHeader,
+    Navigable, NavigableEntry, Section, Tooltip, WithScrollbar, Color, LabelSize, ListItemSpacing,
+};
+use util::ResultExt;
+use workspace::{AppState, ModalView, OpenOptions};
+
+actions!(
+    server_picker,
+    [
+        Toggle,
+        Confirm,
+        Cancel,
+        AddServer,
+        RemoveServer,
+        EditServer,
+    ]
+);
+
+pub fn init(cx: &mut App) {
+    cx.observe_new::<workspace::Workspace>(|workspace, window, cx| {
+        workspace.register_action(toggle);
+    })
+    .detach();
+}
+
+fn toggle(_: &mut workspace::Workspace, _: &Toggle, window: &mut Window, cx: &mut Context<workspace::Workspace>) {
+    // Opens the server picker modal
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    ServerList,
+    AddServer,
+    EditServer(usize),
+}
+
+pub struct ServerPicker {
+    mode: Mode,
+    focus_handle: FocusHandle,
+    servers: ServersFile,
+    selected_index: usize,
+    scroll_handle: ScrollHandle,
+    app_state: Arc<AppState>,
+
+    add_server_name: Entity<Editor>,
+    add_server_host: Entity<Editor>,
+    add_server_username: Entity<Editor>,
+    add_server_port: Entity<Editor>,
+    add_server_error: Option<SharedString>,
+
+    navigable_entries: Vec<NavigableEntry>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ServerPicker {
+    pub fn new(
+        app_state: Arc<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let servers = ServersFile::load().unwrap_or_default();
+
+        let add_server_name = cx.new(|cx| Editor::single_line(window, cx));
+        let add_server_host = cx.new(|cx| Editor::single_line(window, cx));
+        let add_server_username = cx.new(|cx| Editor::single_line(window, cx));
+        let add_server_port = cx.new(|cx| Editor::single_line(window, cx));
+
+        let mut this = Self {
+            mode: Mode::ServerList,
+            focus_handle: cx.focus_handle(),
+            servers,
+            selected_index: 0,
+            scroll_handle: ScrollHandle::new(),
+            app_state,
+            add_server_name,
+            add_server_host,
+            add_server_username,
+            add_server_port,
+            add_server_error: None,
+            navigable_entries: Vec::new(),
+            _subscriptions: Vec::new(),
+        };
+
+        this.rebuild_navigable_entries(cx);
+        this
+    }
+
+    fn rebuild_navigable_entries(&mut self, cx: &mut Context<Self>) {
+        self.navigable_entries.clear();
+        for _ in &self.servers.servers {
+            self.navigable_entries.push(NavigableEntry::focusable(cx));
+        }
+        self.navigable_entries.push(NavigableEntry::focusable(cx));
+    }
+
+    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::ServerList => {
+                if self.selected_index < self.servers.servers.len() {
+                    self.connect_to_server(self.selected_index, window, cx);
+                }
+            }
+            Mode::AddServer => {
+                self.save_new_server(window, cx);
+            }
+            Mode::EditServer(index) => {
+                self.save_edited_server(index, window, cx);
+            }
+        }
+    }
+
+    fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::ServerList => {
+                cx.emit(DismissEvent);
+            }
+            Mode::AddServer | Mode::EditServer(_) => {
+                self.mode = Mode::ServerList;
+                self.clear_add_server_fields(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn add_server(&mut self, _: &AddServer, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = Mode::AddServer;
+        self.add_server_name.update(cx, |editor, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn remove_server(&mut self, _: &RemoveServer, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_index < self.servers.servers.len() {
+            let server = &self.servers.servers[self.selected_index];
+            let id = server.id.clone();
+            self.servers.remove_server(&id);
+            self.servers.save().log_err();
+            self.rebuild_navigable_entries(cx);
+            if self.selected_index >= self.servers.servers.len() && self.selected_index > 0 {
+                self.selected_index -= 1;
+            }
+            cx.notify();
+        }
+    }
+
+    fn clear_add_server_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_server_name.update(cx, |editor, cx| {
+            editor.set_text("", window, cx);
+        });
+        self.add_server_host.update(cx, |editor, cx| {
+            editor.set_text("", window, cx);
+        });
+        self.add_server_username.update(cx, |editor, cx| {
+            editor.set_text("", window, cx);
+        });
+        self.add_server_port.update(cx, |editor, cx| {
+            editor.set_text("", window, cx);
+        });
+        self.add_server_error = None;
+    }
+
+    fn save_new_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.add_server_name.read(cx).text(cx).to_string();
+        let host = self.add_server_host.read(cx).text(cx).to_string();
+        let username = self.add_server_username.read(cx).text(cx).to_string();
+        let port_str = self.add_server_port.read(cx).text(cx).to_string();
+
+        if name.is_empty() || host.is_empty() {
+            self.add_server_error = Some("Name and host are required".into());
+            cx.notify();
+            return;
+        }
+
+        let port = if port_str.is_empty() {
+            None
+        } else {
+            match port_str.parse::<u16>() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    self.add_server_error = Some("Invalid port number".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let server = ServerConfig {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            host,
+            port,
+            username: if username.is_empty() { None } else { Some(username) },
+            last_connected: None,
+            default_path: None,
+        };
+
+        self.servers.add_server(server);
+        if let Err(e) = self.servers.save() {
+            self.add_server_error = Some(format!("Failed to save: {}", e).into());
+            cx.notify();
+            return;
+        }
+
+        self.mode = Mode::ServerList;
+        self.clear_add_server_fields(window, cx);
+        self.rebuild_navigable_entries(cx);
+        cx.notify();
+    }
+
+    fn save_edited_server(&mut self, _index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_new_server(window, cx);
+    }
+
+    fn connect_to_server(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let server = &self.servers.servers[index];
+        let server_id = server.id.clone();
+
+        let connection_options = SshConnectionOptions {
+            host: server.host.clone().into(),
+            username: server.username.clone(),
+            port: server.port,
+            ..Default::default()
+        };
+
+        self.servers.update_last_connected(&server_id);
+        self.servers.save().log_err();
+
+        let default_path = server.default_path.clone();
+        let app_state = self.app_state.clone();
+
+        cx.spawn(|this, mut cx| async move {
+            let paths = if let Some(path) = default_path {
+                vec![std::path::PathBuf::from(path)]
+            } else {
+                vec![std::path::PathBuf::from("/")]
+            };
+
+            let result = recent_projects::open_remote_project(
+                RemoteConnectionOptions::Ssh(connection_options),
+                paths,
+                app_state,
+                OpenOptions::default(),
+                &mut cx,
+            )
+            .await;
+
+            if let Err(e) = result {
+                cx.update(|cx| {
+                    if let Some(this) = this.upgrade() {
+                        this.update(cx, |this, cx| {
+                            this.add_server_error = Some(format!("Connection failed: {}", e).into());
+                            cx.notify();
+                        });
+                    }
+                })
+                .log_err();
+            }
+        })
+        .detach();
+
+        cx.emit(DismissEvent);
+    }
+
+    fn select_prev(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_index > 0 {
+            self.selected_index -= 1;
+            cx.notify();
+        }
+    }
+
+    fn select_next(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let max_index = self.servers.servers.len().saturating_sub(1);
+        if self.selected_index < max_index {
+            self.selected_index += 1;
+            cx.notify();
+        }
+    }
+
+    fn render_server_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let servers = self.servers.servers_sorted_by_recent();
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(
+                div()
+                    .p_2()
+                    .child(Label::new("Dev Servers").size(LabelSize::Large)),
+            )
+            .child(
+                WithScrollbar::vertical(
+                    cx.entity_id(),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .children(servers.iter().enumerate().map(|(index, server)| {
+                            let is_selected = index == self.selected_index;
+                            self.render_server_item(server, is_selected, index, window, cx)
+                        }))
+                        .when(servers.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .p_4()
+                                    .child(Label::new("No servers configured").color(Color::Muted)),
+                            )
+                        }),
+                    self.scroll_handle.clone(),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(
+                        Button::new("add-server", "Add Server")
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_server(&AddServer, window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_server_item(
+        &self,
+        server: &ServerConfig,
+        is_selected: bool,
+        index: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let server_id = server.id.clone();
+        let server_name = server.name.clone();
+        let connection_string = server.connection_string();
+
+        ListItem::new(SharedString::from(format!("server-{}", server_id)))
+            .spacing(ListItemSpacing::Sparse)
+            .selected(is_selected)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(Label::new(server_name))
+                    .child(Label::new(connection_string).size(LabelSize::Small).color(Color::Muted)),
+            )
+            .end_slot(
+                IconButton::new(SharedString::from(format!("remove-{}", index)), IconName::Trash)
+                    .shape(IconButtonShape::Square)
+                    .tooltip(Tooltip::text("Remove server"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove_server(&RemoveServer, window, cx);
+                    })),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.selected_index = index;
+                this.connect_to_server(index, window, cx);
+            }))
+    }
+
+    fn render_add_server_form(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(
+                div()
+                    .p_2()
+                    .child(Label::new("Add Dev Server").size(LabelSize::Large)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new("Name"))
+                            .child(self.add_server_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new("Host"))
+                            .child(self.add_server_host.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new("Username (optional)"))
+                            .child(self.add_server_username.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new("Port (optional)"))
+                            .child(self.add_server_port.clone()),
+                    )
+                    .when_some(self.add_server_error.as_ref(), |this, error| {
+                        this.child(
+                            Label::new(error.clone())
+                                .color(Color::Error),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(
+                        Button::new("cancel", "Cancel")
+                            .style(ButtonStyle::Subtle)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel(&Cancel, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("save", "Save")
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm(&Confirm, window, cx);
+                            })),
+                    ),
+            )
+    }
+}
+
+impl EventEmitter<DismissEvent> for ServerPicker {}
+
+impl Focusable for ServerPicker {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ModalView for ServerPicker {
+    fn on_before_dismiss(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> workspace::DismissDecision {
+        workspace::DismissDecision::Dismiss(true)
+    }
+}
+
+impl Render for ServerPicker {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.mode {
+            Mode::ServerList => self.render_server_list(window, cx).into_any_element(),
+            Mode::AddServer => self.render_add_server_form(window, cx).into_any_element(),
+            Mode::EditServer(_) => self.render_add_server_form(window, cx).into_any_element(),
+        };
+
+        Modal::new("server-picker", None)
+            .w(px(450.0))
+            .child(content)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &zed_actions::editor::MoveUp, window, cx| {
+                this.select_prev(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &zed_actions::editor::MoveDown, window, cx| {
+                this.select_next(window, cx);
+            }))
+    }
+}
+
+pub fn open_server_picker(
+    app_state: Arc<AppState>,
+    window: &mut Window,
+    cx: &mut Context<workspace::Workspace>,
+) {
+    workspace::Workspace::toggle_modal(window, cx, |window, cx| {
+        ServerPicker::new(app_state, window, cx)
+    });
+}

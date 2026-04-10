@@ -1,0 +1,29 @@
+[package]
+name = "server_picker"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/server_picker.rs"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "4.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.1.2", features = ["v4"] }
+
+# Note: These are placeholder dependencies. When integrating into the stripped Zed,
+# these paths should point to the Zed workspace crates:
+# gpui = { path = "../../../crates/gpui" }
+# ui = { path = "../../../crates/ui" }
+# picker = { path = "../../../crates/picker" }
+# editor = { path = "../../../crates/editor" }
+# menu = { path = "../../../crates/menu" }
+# remote = { path = "../../../crates/remote" }
+# workspace = { path = "../../../crates/workspace" }
+# settings = { path = "../../../crates/settings" }
+# util = { path = "../../../crates/util" }
+# recent_projects = { path = "../../../crates/recent_projects" }
+# zed_actions = { path = "../../../crates/zed_actions" }
