@@ -3,7 +3,7 @@
 ## Core Features (Post-Strip)
 
 1. **Server Picker** - Launch shows server list, not empty window
-2. **MCP Proxy** - Auto-connect Claude to server's MemPalace
+2. **Unified MCP Hub** - Local MCP server that aggregates tools for agents
 3. **Rebrand** - Name, icon, remove Zed account
 
 ---
@@ -63,36 +63,66 @@ Components:
 
 ---
 
-## Step 2 (OLD): Server Picker
+## Step 3: Unified MCP Hub ✅ IMPLEMENTED
 
-Replace app launch flow:
+**Location:** `explore/crates/devserver_mcp/`
+
+A local MCP server that provides a unified API for agents, abstracting remote server connections.
+
+### Architecture
 
 ```
-Launch → Server Picker Modal → Select → Connect → Editor
+┌─────────────────────────────────────────────────────────────────────┐
+│                         Local Machine                                │
+│                                                                      │
+│   Claude/Agent ────► devserver-mcp (local hub)                      │
+│                              │                                       │
+│                              ├── Memory Tools ──► MemPalace (remote)│
+│                              ├── Server Tools ──► Server management │
+│                              └── Shell Tools ───► Remote execution  │
+│                                                                      │
+│   Thin Client ─────────────────────────────────► Remote Dev Server  │
+│   (updates ~/.config/devserver/servers.json)                        │
+└─────────────────────────────────────────────────────────────────────┘
 ```
 
-Needs:
-- `~/.config/devserver/servers.json` for saved servers ✅
-- Simple GPUI modal with list + "Add Server" button ✅
-- Connect button triggers existing Zed remote flow ✅
+### Tools Provided
 
-**Done when:** App opens to server list, connects on selection.
+| Category | Tool | Description |
+|----------|------|-------------|
+| **Memory** | `memory_store` | Store knowledge in shared MemPalace |
+| | `memory_recall` | Recall memory by ID |
+| | `memory_search` | Search memories by query |
+| | `memory_forget` | Remove a memory |
+| **Server** | `server_list` | List configured servers |
+| | `server_current` | Get current server info |
+| | `server_status` | Check connection health |
+| **Shell** | `shell_run` | Execute command on remote server |
 
----
-
-## Step 3: MCP Proxy
-
-On connect to server:
-1. Start background SSH to server's MemPalace MCP
-2. Expose locally at `~/.devserver/mcp.sock`
-3. User points Claude at that socket
+### Usage
 
 ```bash
-# User's Claude config (one-time)
-claude mcp add devserver -- nc -U ~/.devserver/mcp.sock
+# Build
+cd explore && cargo build -p devserver-mcp --release
+
+# Install
+cp target/release/devserver-mcp /usr/local/bin/
+
+# Configure Claude (one-time)
+claude mcp add devserver -- devserver-mcp
 ```
 
-**Done when:** Claude queries MemPalace through connected server.
+### Benefits Over Direct Proxy
+
+| Feature | mcp-proxy (old) | devserver-mcp (new) |
+|---------|-----------------|---------------------|
+| MemPalace | Forward only | ✅ Full integration |
+| Server mgmt | ❌ | ✅ List, status |
+| Shell access | ❌ | ✅ Programmatic |
+| Extensible | ❌ | ✅ Add more tools |
+| Single config | ❌ | ✅ One MCP for agents |
+
+**Next:** Add more tools as needed (git integration, project context, etc.)
 
 ---
 
@@ -107,6 +137,28 @@ claude mcp add devserver -- nc -U ~/.devserver/mcp.sock
 
 ---
 
+## Future Tool Categories
+
+These can be added to devserver-mcp as needed:
+
+### Git Tools
+- `git_status` - Current repo status
+- `git_diff` - Show changes
+- `git_log` - Recent commits
+- `git_branch` - Branch operations
+
+### Project Context
+- `project_current` - What's open in Zed
+- `project_files` - List project files
+- `project_search` - Search within project
+
+### Local Tools
+- `clipboard_read/write` - System clipboard
+- `notify` - Desktop notifications
+- `open_url` - Open in browser
+
+---
+
 ## Validation
 
 ```
@@ -114,6 +166,8 @@ claude mcp add devserver -- nc -U ~/.devserver/mcp.sock
 [ ] Launches to server picker
 [ ] Connects to dev server
 [ ] Editor/LSP/terminal work
-[ ] MCP proxy connects Claude to MemPalace
+[ ] devserver-mcp connects to remote MemPalace
+[ ] Agent can use memory_* tools
+[ ] Agent can use shell_run
 [ ] No Zed branding
 ```
